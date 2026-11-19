@@ -10,3 +10,5 @@ google-genai
 mutagen
 # optional: offline BPM/key/energy analysis in the library scanner
 librosa
+# optional: Coach web search via mcp-searxng tool-calling (also: npm install --prefix tools mcp-searxng)
+mcp

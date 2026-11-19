@@ -17,3 +17,6 @@ mix*.csv
 # Machine-local secrets
 .env.local
 ai-dj-llm-log.json
+
+# mcp-searxng (npm install --prefix tools mcp-searxng)
+tools/

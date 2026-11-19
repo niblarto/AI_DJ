@@ -652,12 +652,52 @@ def coach_chat():
     if not messages:
         return jsonify({"error": "No messages"}), 400
     model = body.get("model") or app.config["MODEL"]
+    system = body.get("system") or ""
+    sources: list[dict] = []
+    note = None
+    if body.get("web"):
+        # Preferred: the model calls mcp-searxng's tools itself (Ollama
+        # tool-calling). If that's unavailable, fall back to searching once for
+        # the newest user message and putting the results in the prompt.
+        from .mcp_search import McpSearchError, chat_text_with_search
+        from .websearch import SearchError, results_block, searxng_search
+
+        # "web": true  -> the 🌐 button: at least one search is required.
+        # "web": "auto" -> normal chat: the tools are offered, the model decides.
+        required = body.get("web") != "auto"
+        try:
+            out = chat_text_with_search(
+                system, messages, model, timeout=900 if body.get("think") else 300, required=required, think=bool(body.get("think"))
+            )
+            return jsonify({"reply": out["reply"], "model": model, "sources": out["sources"], "searches": out["calls"], "mode": "tools"})
+        except (McpSearchError, ImportError) as e:
+            note = f"Tool calling unavailable ({e})."
+        except Exception as e:
+            if required:
+                return jsonify({"error": str(e)}), 502
+            note = f"Web tools failed ({e})."
+
+        if required:
+            # Fallback for the button: search once and put the results in the prompt.
+            note += " Searched once instead."
+            question = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+            try:
+                results = searxng_search(question)
+            except SearchError as e:
+                return jsonify({"error": f"Web search failed: {e}"}), 502
+            system += results_block(results)
+            sources = [{"title": r["title"], "url": r["url"]} for r in results]
+        else:
+            body["web"] = False  # plain chat without search; reply below carries no sources
     try:
         think = bool(body.get("think"))
-        reply = chat_text(body.get("system") or "", messages, model=model, timeout=900 if think else 300, think=think)
+        reply = chat_text(system, messages, model=model, timeout=900 if think else 300, think=think)
     except Exception as e:
         return jsonify({"error": str(e)}), 502
-    return jsonify({"reply": reply, "model": model})
+    out = {"reply": reply, "model": model}
+    if body.get("web"):
+        out.update(sources=sources, mode="prefetch", note=note)
+    return jsonify(out)
 
 
 @app.post("/coach/embed")
