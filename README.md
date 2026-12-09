@@ -261,3 +261,16 @@ and crossfading. (Options → Preferences → Auto DJ to tune transition length.
 Secrets and machine-local values can live in a git-ignored `.env.local` at
 the repo root (`KEY=value` lines, loaded on import; real environment
 variables take precedence) — this is also how the Windows services see them.
+
+
+## llamAmpere / Qwen4 (optional local model)
+
+`qwen4-35b-a3b` appears in the model lists (`/models`) when
+`C:\LLM\models\qwen4\Qwen4-35B-A3B-ATX-10GB-3.1bpw.gguf` exists. Choosing it
+(Settings -> AI DJ -> Local LLM, or Coach -> Ollama model) routes calls to a
+llamAmpere `llama-server` at `LLAMPERE_URL` (default `http://127.0.0.1:8080`),
+started on demand by the service (same flags as `C:\LLM\start-qwen4.ps1`; log in `C:\LLM\llama-server.log`; `LLAMPERE_AUTOSTART=0` makes it manual). The 10 GB GPU can't hold both
+models, so choosing Qwen4 unloads Ollama's models and the next Ollama request
+stops llama-server. First Qwen4 call after a switch waits for the model to load.
+Service-wide default: `AI_DJ_MODEL` (qwen3.5:9b unless set). Other env vars:
+`LLAMPERE_URL`, `LLAMPERE_DIR`, `LLAMPERE_MODEL_FILE`.

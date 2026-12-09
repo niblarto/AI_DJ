@@ -96,6 +96,55 @@ def health():
     return jsonify({"ok": True, "llm": llm_ok, "claude": claude_ok, "claudeModels": CLAUDE_MODELS})
 
 
+_activation = {"model": None, "state": "idle", "error": None}
+_activation_lock = threading.Lock()
+
+
+def _activate_worker(model: str):
+    """Switch the GPU to `model`: Qwen4 -> (unload Ollama, start llama-server);
+    anything else -> (stop llama-server, preload the Ollama model)."""
+    import requests as rq
+
+    from .llm import OLLAMA_URL, _ensure_llampere, is_llampere_model, release_llampere
+
+    try:
+        if is_llampere_model(model):
+            _ensure_llampere()
+        else:
+            release_llampere()
+            if app.config["USE_LLM"]:
+                rq.post(f"{OLLAMA_URL}/api/generate", json={"model": model, "keep_alive": "30m"}, timeout=300).raise_for_status()
+        state, err = "ready", None
+    except Exception as e:
+        state, err = "error", str(e)[:300]
+    with _activation_lock:
+        if _activation["model"] == model:
+            _activation.update(state=state, error=err)
+
+
+@app.post("/activate-model")
+def activate_model():
+    """Called by the Running app when the default model changes in Settings:
+    reconfigures the GPU (start/stop llama-server, load the Ollama model) in
+    the background. Poll GET /activate-model for progress."""
+    body = request.get_json(silent=True) or {}
+    model = (body.get("model") or app.config["MODEL"]).strip()
+    from .llm import is_claude_model, is_gemini_model
+
+    if is_claude_model(model) or is_gemini_model(model):
+        return jsonify({"model": model, "state": "ready", "error": None})
+    with _activation_lock:
+        _activation.update(model=model, state="loading", error=None)
+    threading.Thread(target=_activate_worker, args=(model,), daemon=True).start()
+    return jsonify({"model": model, "state": "loading", "error": None}), 202
+
+
+@app.get("/activate-model")
+def activation_status():
+    with _activation_lock:
+        return jsonify(dict(_activation))
+
+
 @app.post("/settings/claude-key")
 def set_claude_key():
     """Saves the Claude API key sent by the Running app's Settings page.
@@ -147,11 +196,21 @@ def models():
 
         from .llm import OLLAMA_URL
 
-        resp = rq.get(f"{OLLAMA_URL}/api/tags", timeout=5)
-        resp.raise_for_status()
-        data = resp.json()
+        from .llm import LLAMPERE_MODEL_NAME, llampere_installed
+
+        try:
+            resp = rq.get(f"{OLLAMA_URL}/api/tags", timeout=5)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception:
+            if not llampere_installed():
+                raise
+            data = {"models": []}  # Ollama is off but Qwen4 can still be offered
+        extra = []
+        if llampere_installed():
+            extra.append({"name": LLAMPERE_MODEL_NAME, "sizeBytes": 13949677952, "capabilities": ["completion"]})
         return jsonify({
-            "models": [
+            "models": extra + [
                 {"name": m["name"], "sizeBytes": m.get("size"), "capabilities": m.get("capabilities") or ["completion"]}
                 for m in data.get("models", [])
                 # nomic-embed-text and similar embedding-only models report
@@ -163,6 +222,84 @@ def models():
         })
     except Exception as e:
         return jsonify({"error": str(e), "models": []}), 200
+
+
+# ── GPU monitor ───────────────────────────────────────────────────────────────
+# A light sampler keeps the last 30 minutes of VRAM readings so the app can ask
+# "what was the peak over the last N seconds" while a mix or Coach reply runs.
+_gpu_samples: list[tuple[float, int, int, int]] = []  # (time, usedMiB, totalMiB, util%)
+_gpu_lock = threading.Lock()
+_gpu_thread_started = False
+
+
+def _gpu_sampler():
+    import subprocess
+    import time
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    while True:
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5, creationflags=flags,
+            ).stdout.strip().splitlines()[0]
+            used, total, util = (int(float(x)) for x in out.split(","))
+            now = time.time()
+            with _gpu_lock:
+                _gpu_samples.append((now, used, total, util))
+                cutoff = now - 1800
+                while _gpu_samples and _gpu_samples[0][0] < cutoff:
+                    _gpu_samples.pop(0)
+        except Exception:
+            pass
+        time.sleep(1.5)
+
+
+@app.get("/gpu-status")
+def gpu_status():
+    """Live VRAM, peak VRAM over the last `seconds`, and GPU->CPU spill for the
+    loaded model, for the Coach page and mix progress bars."""
+    import time
+
+    global _gpu_thread_started
+    if not _gpu_thread_started:
+        _gpu_thread_started = True
+        threading.Thread(target=_gpu_sampler, daemon=True).start()
+    try:
+        seconds = max(5, min(1800, int(request.args.get("seconds", "120"))))
+    except ValueError:
+        seconds = 120
+    with _gpu_lock:
+        window = [s for s in _gpu_samples if s[0] >= time.time() - seconds]
+        last = _gpu_samples[-1] if _gpu_samples else None
+    out: dict = {"gpu": None, "backend": "none", "models": []}
+    if last:
+        out["gpu"] = {
+            "usedMiB": last[1], "totalMiB": last[2], "utilPercent": last[3],
+            "peakMiB": max((s[1] for s in window), default=last[1]),
+            "sampledAgoSec": round(time.time() - last[0], 1),
+        }
+    try:
+        import requests as rq
+
+        from .llm import OLLAMA_URL, _llampere_up
+
+        if _llampere_up():
+            out["backend"] = "llamampere"
+            # --cpu-moe keeps the routed experts in system RAM by design; the
+            # attention layers, KV cache and an expert cache sit in VRAM.
+            out["models"] = [{"name": "qwen4-35b-a3b", "expertsInRam": True}]
+        else:
+            ps = rq.get(f"{OLLAMA_URL}/api/ps", timeout=3).json().get("models", [])
+            if ps:
+                out["backend"] = "ollama"
+            for m in ps:
+                size, vram = m.get("size") or 0, m.get("size_vram") or 0
+                gpu_pct = round(vram / size * 100) if size else 0
+                out["models"].append({"name": m["name"], "gpuPercent": gpu_pct, "cpuPercent": 100 - gpu_pct})
+    except Exception:
+        pass
+    return jsonify(out)
 
 
 @app.get("/model-status")
@@ -666,6 +803,11 @@ def coach_chat():
         # "web": "auto" -> normal chat: the tools are offered, the model decides.
         required = body.get("web") != "auto"
         try:
+            from .llm import is_llampere_model
+            if is_llampere_model(model):
+                # The tool-calling loop talks to Ollama; llamAmpere models use
+                # the search-once-and-inject fallback below.
+                raise McpSearchError("tool calling is Ollama-only")
             out = chat_text_with_search(
                 system, messages, model, timeout=900 if body.get("think") else 300, required=required, think=bool(body.get("think"))
             )
@@ -715,6 +857,7 @@ def coach_embed():
 
 
 def main():
+    global _gpu_thread_started
     parser = argparse.ArgumentParser(description="AI DJ workout-mix service.")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
@@ -724,6 +867,9 @@ def main():
 
     app.config["USE_LLM"] = not args.no_llm
     app.config["MODEL"] = args.model
+    if not _gpu_thread_started:
+        _gpu_thread_started = True
+        threading.Thread(target=_gpu_sampler, daemon=True).start()
     print(f"AI DJ service on http://{args.host}:{args.port}  (LLM: {not args.no_llm})", file=sys.stderr)
     app.run(host=args.host, port=args.port)
 

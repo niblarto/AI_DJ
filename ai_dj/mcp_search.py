@@ -101,6 +101,8 @@ def _ollama_chat(model: str, messages: list[dict], tools: list[dict] | None, tem
     }
     if tools:
         payload["tools"] = tools
+    from .llm import release_llampere
+    release_llampere()  # give the GPU back to Ollama if Qwen4 had it
     try:
         resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=timeout)
     except requests.ConnectionError as e:

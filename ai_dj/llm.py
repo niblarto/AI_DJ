@@ -14,6 +14,12 @@ import requests
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 DEFAULT_MODEL = os.environ.get("AI_DJ_MODEL", "qwen3.5:9b")
 
+# llamAmpere (llama.cpp fork, OpenAI-compatible llama-server) running the
+# Qwen4-35B-A3B 10GB model. Any model name starting with "qwen4" or
+# "llamampere" routes here instead of Ollama. See README "llamAmpere".
+LLAMPERE_URL = os.environ.get("LLAMPERE_URL", "http://127.0.0.1:8080")
+LLAMPERE_PREFIXES = ("qwen4", "llamampere")
+
 # Claude models selectable from Settings. Sonnet 5 is the default per
 # SKILL.md guidance for cost-sensitive production workloads; Opus is offered
 # for users who want the ceiling.
@@ -175,6 +181,7 @@ def estimate_cost_usd(model: str, usage: dict) -> float:
 # ── Ollama backend ────────────────────────────────────────────────────────────
 
 def _chat_json_ollama(system: str, user: str, model: str, temperature: float, timeout: int) -> tuple[dict, str]:
+    release_llampere()
     try:
         resp = requests.post(
             f"{OLLAMA_URL}/api/chat",
@@ -218,6 +225,182 @@ def _chat_json_ollama(system: str, user: str, model: str, temperature: float, ti
         return json.loads(content), content
     except json.JSONDecodeError as e:
         raise OllamaError(f"Model returned non-JSON output: {content[:200]!r}") from e
+
+
+# ── llamAmpere backend (OpenAI-compatible llama-server) ───────────────────────
+
+def is_llampere_model(model: str) -> bool:
+    return (model or "").lower().startswith(LLAMPERE_PREFIXES)
+
+
+# Qwen3.5 stays the default; set AI_DJ_MODEL=qwen4-35b-a3b to make Qwen4 the
+# service default (the Pi's Settings model choice overrides it per request).
+
+
+def _strip_think(text: str) -> str:
+    import re
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    # Unterminated block (output cut off while thinking): drop it all.
+    if "<think>" in text:
+        text = text.split("<think>", 1)[0]
+    return text.strip()
+
+
+# The 3080 can't hold Ollama's model and llama-server at once, so the two are
+# swapped on demand: a qwen4 request starts llama-server (after unloading
+# Ollama's models); the next Ollama request stops it again.
+LLAMPERE_DIR = os.environ.get("LLAMPERE_DIR", r"C:\LLM\llamampere")
+LLAMPERE_MODEL_FILE = os.environ.get("LLAMPERE_MODEL_FILE", r"C:\LLM\models\qwen4\Qwen4-35B-A3B-ATX-10GB-3.1bpw.gguf")
+LLAMPERE_MODEL_NAME = "qwen4-35b-a3b"
+_llampere_lock = threading.Lock()
+
+
+def llampere_installed() -> bool:
+    return os.path.exists(LLAMPERE_MODEL_FILE)
+
+
+def _llampere_up() -> bool:
+    try:
+        return requests.get(f"{LLAMPERE_URL}/health", timeout=2).status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def _llampere_running() -> bool:
+    try:
+        requests.get(f"{LLAMPERE_URL}/health", timeout=2)
+        return True  # any HTTP answer (even 503 while loading) means a server is there
+    except requests.RequestException:
+        return False
+
+
+LLAMPERE_AUTOSTART = os.environ.get("LLAMPERE_AUTOSTART", "1") == "1"
+
+
+def _unload_ollama():
+    """Free the GPU: unload whatever Ollama has resident and wait for it."""
+    import time
+
+    try:
+        for m in requests.get(f"{OLLAMA_URL}/api/ps", timeout=3).json().get("models", []):
+            requests.post(f"{OLLAMA_URL}/api/generate", json={"model": m["name"], "keep_alive": 0}, timeout=15)
+        for _ in range(20):
+            if not requests.get(f"{OLLAMA_URL}/api/ps", timeout=3).json().get("models"):
+                break
+            time.sleep(1)
+        time.sleep(3)
+    except Exception:
+        pass
+
+
+def _ensure_llampere(boot_timeout: int = 300):
+    """Make sure llama-server is answering. It can't be launched from the
+    LocalSystem service (CUDA out-of-memory in session 0), so by default the
+    user starts C:/LLM/start-qwen4.ps1; set LLAMPERE_AUTOSTART=1 to have the
+    service try anyway (works when the service runs as the desktop user)."""
+    import subprocess
+    import time
+
+    with _llampere_lock:
+        if _llampere_up():
+            return
+        proc = None
+        if not _llampere_running():
+            if not llampere_installed():
+                raise OllamaError(f"Qwen4 model file not found at {LLAMPERE_MODEL_FILE}")
+            _unload_ollama()
+            if not LLAMPERE_AUTOSTART:
+                raise OllamaError("Qwen4 isn't running - Ollama has been unloaded; start C:/LLM/start-qwen4.ps1 on the PC, then retry")
+            import glob
+
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            exes = glob.glob(os.path.join(LLAMPERE_DIR, "**", "llama-server.exe"), recursive=True)
+            if not exes:
+                raise OllamaError(f"llama-server.exe not found under {LLAMPERE_DIR}")
+            ple = os.path.join(os.path.dirname(LLAMPERE_MODEL_FILE), "qwen4_ple_q8_0.gguf")
+            cmd = [exes[0], "-m", LLAMPERE_MODEL_FILE, "--ple", ple, "-c", "131072", "-np", "1",
+                   "-fa", "on", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4", "--cpu-moe", "--moe-cache", "auto",
+                   "--host", "127.0.0.1", "--port", LLAMPERE_URL.rsplit(":", 1)[-1].strip("/")]
+            log = open(os.path.join(LLAMPERE_DIR, "..", "llama-server.log"), "wb")
+            proc = subprocess.Popen(cmd, cwd=os.path.dirname(exes[0]), creationflags=flags, close_fds=True,
+                                    stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        deadline = time.monotonic() + boot_timeout
+        while time.monotonic() < deadline:
+            if _llampere_up():
+                return
+            if proc is not None and proc.poll() is not None:
+                raise OllamaError(f"llama-server exited during startup (code {proc.returncode}) - see C:/LLM/llama-server.log")
+            time.sleep(2)
+        raise OllamaError("llamAmpere did not become ready in time (model still loading, or it failed to start)")
+
+
+def release_llampere():
+    """Stop llama-server (if running) so Ollama can have the GPU back."""
+    import subprocess
+
+    with _llampere_lock:
+        if not _llampere_running():
+            return
+        subprocess.run(["taskkill", "/IM", "llama-server.exe", "/F"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _llampere_post(messages: list[dict], temperature: float, max_tokens: int, think: bool,
+                   json_mode: bool, timeout: int) -> str:
+    body = {
+        "model": "qwen4",  # llama-server serves its one loaded model whatever the name
+        "messages": messages,
+        "temperature": temperature,
+        "top_p": 0.95,
+        "top_k": 20,
+        "max_tokens": max_tokens,
+        "stream": False,
+        # Qwen-style switch; servers that don't know it ignore it, and
+        # _strip_think removes any <think> block that still appears.
+        "chat_template_kwargs": {"enable_thinking": bool(think)},
+    }
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    _ensure_llampere()
+    try:
+        resp = requests.post(f"{LLAMPERE_URL}/v1/chat/completions", json=body, timeout=timeout)
+    except requests.ConnectionError as e:
+        raise OllamaError(
+            f"Cannot reach llamAmpere at {LLAMPERE_URL} - is the llama-server running? "
+            "(start C:\\LLM\\start-qwen4.ps1)"
+        ) from e
+    if resp.status_code >= 400:
+        raise OllamaError(f"llamAmpere error {resp.status_code}: {resp.text[:200]}")
+    msg = (resp.json().get("choices") or [{}])[0].get("message", {})
+    return _strip_think(msg.get("content") or "")
+
+
+def _chat_json_llampere(system: str, user: str, temperature: float, timeout: int) -> tuple[dict, str]:
+    content = _llampere_post(
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        temperature, 4096, False, True, timeout,
+    )
+    try:
+        return json.loads(content), content
+    except json.JSONDecodeError:
+        # Tolerate prose or code fences around the object.
+        a, b = content.find("{"), content.rfind("}")
+        if a >= 0 and b > a:
+            try:
+                return json.loads(content[a:b + 1]), content
+            except json.JSONDecodeError:
+                pass
+        raise OllamaError(f"Model returned non-JSON output: {content[:200]!r}")
+
+
+def _chat_text_llampere(system: str, messages: list[dict], temperature: float, timeout: int, think: bool) -> str:
+    text = _llampere_post(
+        [{"role": "system", "content": system}, *messages],
+        1.0 if think else temperature, 12288 if think else 2048, think, False, timeout,
+    )
+    if not text:
+        raise OllamaError("Model returned an empty reply")
+    return text
 
 
 # ── Claude backend ────────────────────────────────────────────────────────────
@@ -413,6 +596,8 @@ def chat_json(
             result, raw_text = _chat_json_claude(system, user, model, effort, timeout)
         elif is_gemini_model(model):
             result, raw_text = _chat_json_gemini(system, user, model, timeout)
+        elif is_llampere_model(model):
+            result, raw_text = _chat_json_llampere(system, user, temperature, timeout)
         else:
             result, raw_text = _chat_json_ollama(system, user, model, temperature, timeout)
     except Exception as e:
@@ -440,6 +625,7 @@ COACH_NUM_CTX = 16384
 
 
 def _chat_text_ollama(system: str, messages: list[dict], model: str, temperature: float, timeout: int, think: bool = False) -> str:
+    release_llampere()
     try:
         resp = requests.post(
             f"{OLLAMA_URL}/api/chat",
@@ -592,6 +778,8 @@ def chat_text(
             text = _chat_text_claude(system, messages, model, effort, timeout)
         elif is_gemini_model(model):
             text = _chat_text_gemini(system, messages, model, timeout)
+        elif is_llampere_model(model):
+            text = _chat_text_llampere(system, messages, temperature, timeout, think)
         else:
             text = _chat_text_ollama(system, messages, model, temperature, timeout, think)
     except Exception as e:

@@ -59,7 +59,8 @@ def max_projected_duration(lines: list[str]) -> float | None:
 ENERGY_BOUNDS = {
     "warmup": (0.45, 0.85),
     "work": (0.60, 1.00),
-    "easy": (0.00, 0.55),
+    # Easy runs: high-energy music is used FIRST (see EASY_HIGH_ENERGY_FIRST), so the window is fully open.
+    "easy": (0.00, 1.00),
     "cooldown": (0.00, 0.60),
     "rest": (0.00, 0.50),
     # Strength sessions: no cadence to match (pace_sec is None so BPM is
@@ -72,6 +73,13 @@ ENERGY_BOUNDS = {
 # runner locks cadence to the music, so tempo stays tight for every kind and
 # the energy window pads open instead when the pool runs dry.
 CHILL_KINDS = {"easy", "cooldown", "rest"}
+
+# Easy segments (the body of an easy run) rank their candidates highest-energy first, ahead of BPM closeness (BPM is
+# still held to the tolerance window, and a Settings "sweet spot" BPM still outranks energy). That also makes the
+# one-track-per-artist dedupe keep each artist's highest-energy track, and the LLM is told to favour the top of the
+# list. Cooldown/rest segments keep the calm energy window. The auto-ease bias (easy_bias_sec) no longer lowers the
+# easy energy ceiling; it still slows the target BPM.
+EASY_HIGH_ENERGY_FIRST = True
 
 # BPM tolerance widens further for warmup/easy/cooldown/rest before landing
 # on a pool - these are paces where a wider tempo spread doesn't hurt (a
@@ -1116,7 +1124,7 @@ def _segment_pool(
     e_lo, e_hi = ENERGY_BOUNDS[seg.kind]
     # Runner has been going faster than target on easy runs — calm the music
     # down further: ~0.05 off the energy ceiling per 10 s/mi of overshoot.
-    if seg.kind in CHILL_KINDS and easy_bias_sec > 0:
+    if seg.kind in CHILL_KINDS and not (EASY_HIGH_ENERGY_FIRST and seg.kind == "easy") and easy_bias_sec > 0:
         e_hi = max(0.35, e_hi - min(0.15, easy_bias_sec * 0.005))
     # BPM outranks energy for every kind: hold the tolerance tight and pad the
     # energy window open instead. Use the Run BPM limits in Settings to steer
@@ -1193,6 +1201,9 @@ def _segment_pool(
         else:
             # No tempo target (strength): keep each artist's highest-energy track
             dist = -pool["Energy"].astype(float)
+        # Easy run: highest energy first, BPM closeness only breaks ties (unless a sweet-spot BPM is set).
+        energy_first = EASY_HIGH_ENERGY_FIRST and seg.kind == "easy" and not sweet_bpm and "Energy" in pool.columns
+        rank = -pool["Energy"].astype(float) if energy_first else dist
         if play_counts:
             # Within a play-count tier, dist (BPM/energy fit) still breaks
             # ties — see PLAY_COUNT_WEIGHT above. A thumbs-upped track
@@ -1203,9 +1214,9 @@ def _segment_pool(
             weight = weight.clip(upper=PLAY_COUNT_WEIGHT_CAP)
             if boosted:
                 weight = weight.where(~pool["Track URI"].isin(boosted), 0)
-            pool = pool.loc[pd.DataFrame({"weight": weight, "dist": dist}).sort_values(["weight", "dist"], kind="stable").index]
+            pool = pool.loc[pd.DataFrame({"weight": weight, "rank": rank, "dist": dist}).sort_values(["weight", "rank", "dist"], kind="stable").index]
         else:
-            pool = pool.loc[dist.sort_values(kind="stable").index]
+            pool = pool.loc[pd.DataFrame({"rank": rank, "dist": dist}).sort_values(["rank", "dist"], kind="stable").index]
         pool = pool.loc[~pool["Artist Name(s)"].map(_primary_artist).duplicated()]
         # Fresh tracks always precede played/avoided ones as two separate
         # blocks (not a combined distance score) - with a large pool, a
@@ -1327,12 +1338,17 @@ def _chain_order(pool: pd.DataFrame, anchor: pd.DataFrame | None) -> list[int]:
 def _bpm_smooth_order(chosen: pd.DataFrame, target_bpm: float | None) -> pd.DataFrame:
     """Reorders a segment's already-selected tracks slowest to fastest by
     effective BPM, so playback steadily climbs across the segment with the
-    smallest possible jump between every consecutive pair. No-op for
+    smallest possible jump between every consecutive pair. Tracks at the same
+    BPM (same whole number) play in rising energy order, so a stretch at one
+    tempo builds instead of starting on its liveliest track. No-op for
     target_bpm=None (strength segments have no tempo target)."""
     if len(chosen) <= 1 or target_bpm is None:
         return chosen
-    eff = chosen["Tempo"].map(lambda t: _effective_run_tempo(float(t)))
-    return chosen.loc[eff.sort_values(kind="stable").index]
+    key = pd.DataFrame({
+        "bpm": chosen["Tempo"].map(lambda t: round(_effective_run_tempo(float(t)))),
+        "energy": chosen["Energy"].astype(float) if "Energy" in chosen.columns else 0.0,
+    }, index=chosen.index)
+    return chosen.loc[key.sort_values(["bpm", "energy"], kind="stable").index]
 
 
 def _fit_duration(ordered: pd.DataFrame, budget_sec: float, overshoot: bool = False) -> pd.DataFrame:
@@ -1930,7 +1946,7 @@ def build_workout_playlist(
                 + {
                     "warmup": "Easing in - upbeat but not full throttle.",
                     "work": "Hard effort - driving, motivating, relentless. Faster than the cadence target is fine, even better - only slower tracks are a mismatch here.",
-                    "easy": "Conversational effort - chilled, laid-back, mellow; nothing aggressive or high-energy.",
+                    "easy": "Easy conversational effort - upbeat, high-energy, feel-good music. The candidates are listed highest-energy first: favour the tracks near the top of the list and use high-energy tracks before lower-energy ones.",
                     "cooldown": "Winding down - relaxed and light.",
                     "rest": "Recovery - calm.",
                     "strength": "Strength training - up-tempo, high-energy, powerful and motivating; any BPM.",
